@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.request
 import threading
 import time
 from collections import defaultdict
 from typing import Dict, Optional, Tuple
 
-from lib import LANES, QUEUE_ROOT, STATES
+from lib import LANES, OLLAMA_HOST, QUEUE_ROOT, STATES
 
 STATS_PATH = os.environ.get("LLOCKET_STATS_PATH", os.path.expanduser("~/llocket/run/stats.jsonl"))
 
@@ -31,7 +32,10 @@ COUNTERS = (  # (metric, stats field, help)
     ("llocket_prompt_eval_seconds_total", "prompt_s", "Time spent evaluating prompts"),
     ("llocket_eval_tokens_total", "eval_tokens", "Tokens generated"),
     ("llocket_eval_seconds_total", "eval_s", "Time spent generating"),
+    ("llocket_eval_passes_total", "passes", "Forward passes over the weights while generating: "
+     "tokens less accepted speculative drafts"),
 )
+MODELS_TTL_S = 600.0
 
 
 def record_outcome(job: dict, outcome: str, runtime_s: float, output: Optional[dict] = None,
@@ -44,6 +48,7 @@ def record_outcome(job: dict, outcome: str, runtime_s: float, output: Optional[d
             "lane": job.get("lane") or "standard", "outcome": outcome, "runtime_s": round(runtime_s, 3),
             "prompt_tokens": out.get("prompt_eval_count") or 0, "prompt_s": round(ns("prompt_eval_duration_ns"), 3),
             "eval_tokens": out.get("eval_count") or 0, "eval_s": round(ns("eval_duration_ns"), 3),
+            "passes": max(0, (out.get("eval_count") or 0) - (out.get("draft_n_accepted") or 0)),
             "backend": out.get("backend") or ""}
     try:
         path = path or STATS_PATH
@@ -92,6 +97,26 @@ class _Totals:
 
 
 _totals = _Totals()
+_models = {"at": -1e9, "rows": []}
+
+
+def model_sizes(host: str = None, now: float = None) -> list:
+    """(model, bytes, moe) for each installed model, from Ollama's /api/tags,
+    cached MODELS_TTL_S. A mixture-of-experts model reads only some of its
+    weights per token, so bytes x passes overstates its memory traffic."""
+    now = time.time() if now is None else now
+    if now - _models["at"] < MODELS_TTL_S:
+        return _models["rows"]
+    rows = []
+    try:
+        with urllib.request.urlopen(f"{host or OLLAMA_HOST}/api/tags", timeout=2) as r:
+            for m in json.load(r).get("models", []):
+                fams = " ".join([(m.get("details") or {}).get("family") or ""] + ((m.get("details") or {}).get("families") or []))
+                rows.append((m.get("name", ""), int(m.get("size") or 0), "moe" in fams.lower()))
+    except (OSError, ValueError):
+        rows = _models["rows"]                                     # keep the last good list
+    _models.update(at=now, rows=rows)
+    return rows
 
 
 def _esc(v: str) -> str:
@@ -141,4 +166,8 @@ def render(queue_root: str = None, stats_path: str = None) -> str:
             out += [f"# HELP {metric} {help_} (done attempts)", f"# TYPE {metric} counter"]
             out += [f"{metric}{_labels(project=p, model=m)} {round(s[field], 3)}"
                     for (p, m), s in sorted(_totals.sums.items())]
+    sizes = model_sizes()
+    out += ["# HELP llocket_model_bytes Installed model size; with llocket_eval_passes_total, an estimate of "
+            "memory read while generating (an upper bound when moe=\"true\")", "# TYPE llocket_model_bytes gauge"]
+    out += [f"llocket_model_bytes{_labels(model=m, moe=str(moe).lower())} {b}" for m, b, moe in sizes]
     return "\n".join(out) + "\n"
