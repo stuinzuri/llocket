@@ -297,6 +297,11 @@ after an engine change or a hardware move.
   `{"ollama": {"host", "version"}, "llama_server": {"binary", "version"} or null}`
   (`engines.py`; Ollama re-checked every few minutes, a llama-server binary
   whenever it changes).
+- `GET /metrics` is Prometheus text (`metrics.py`): jobs per queue state and
+  queued per lane, and finished attempts by project, model and outcome, with
+  runtime, prompt and generated token counts and timings. The worker appends
+  one line per attempt to a local stats file (`LLOCKET_STATS_PATH`, default
+  `~/llocket/run/stats.jsonl`). Counts and timings only, never content.
 - `output.json` has `tags`: the job's tags followed by the run tags. Use a
   `name:value` form so tags group and filter cleanly.
 
