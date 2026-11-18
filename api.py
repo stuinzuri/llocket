@@ -153,6 +153,14 @@ def _supersede(project: str, dedupe_key: str, new_id: str) -> list:
     return gone
 
 
+@app.get("/metrics")
+def prometheus_metrics():
+    """Queue depth and finished-job totals in Prometheus text format (metrics.py)."""
+    import metrics
+    from fastapi.responses import PlainTextResponse
+    return PlainTextResponse(metrics.render(), media_type="text/plain; version=0.0.4")
+
+
 @app.get("/engines")
 def engine_versions():
     """The engine versions this host runs: Ollama, and llama-server when the

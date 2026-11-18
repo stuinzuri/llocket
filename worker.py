@@ -24,6 +24,7 @@ import os
 import sys
 import time
 import urllib.error
+from datetime import datetime
 
 from lib import (
     OLLAMA_HOST,
@@ -42,6 +43,7 @@ from lib import (
     substitute_outputs,
 )
 import engines
+from metrics import record_outcome
 import llama_server
 
 POLL_INTERVAL_SECONDS = 5
@@ -72,6 +74,7 @@ def _requeue_or_fail(job_dir: str, job: dict, reason: str) -> None:
         print(f"[{job_id}] attempts={job['attempts']}/{job['max_attempts']} -> requeued: {reason}")
 
     os.rename(job_dir, dest)
+    record_outcome(job, job["status"] if job["status"] == "failed" else "requeued", _attempt_s(job))
 
 
 def _chip_tag() -> list:
@@ -217,7 +220,17 @@ def recover_orphans() -> None:
         _requeue_or_fail(job_dir, job, "orphaned in running/ (worker restarted or crashed mid-job)")
 
 
+def _attempt_s(job: dict) -> float:
+    """Seconds since this attempt started (0 if it never did)."""
+    try:
+        started = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, AttributeError):
+        return 0.0
+    return max(0.0, time.time() - started)
+
+
 def _fail_unrunnable(job_dir: str, job: dict, reason: str) -> None:
+    record_outcome(job, "failed", _attempt_s(job))
     job["status"] = "failed"
     job["error"] = reason
     job["updated_at"] = now_iso()
@@ -364,6 +377,7 @@ def process_job(job_dir: str) -> None:
     result["tags"] = run_tags(job, result)
 
     atomic_write_json(job_dir, "output.json", output_doc(result))
+    record_outcome(job, "done", elapsed, output_doc(result))
 
     job["status"] = "done"
     job["updated_at"] = now_iso()
