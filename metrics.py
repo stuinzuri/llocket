@@ -154,7 +154,7 @@ def _count(path: str) -> int:
         return -1
 
 
-def render(queue_root: str = None, stats_path: str = None) -> str:
+def render(queue_root: str = None, stats_path: str = None, power_state: str = None) -> str:
     queue_root = queue_root or QUEUE_ROOT
     out = ["# HELP llocket_jobs Jobs in each queue state (-1: the state directory can't be read)",
            "# TYPE llocket_jobs gauge"]
@@ -191,6 +191,13 @@ def render(queue_root: str = None, stats_path: str = None) -> str:
         out += ["# HELP llocket_job_wait_jobs_total Done jobs counted in llocket_job_wait_seconds_total",
                 "# TYPE llocket_job_wait_jobs_total counter"]
         out += [f"llocket_job_wait_jobs_total{_labels(lane=lane)} {w[1]}" for lane, w in sorted(_totals.waits.items())]
+    import power_guard
+    power = power_guard.read_state(path=power_state or power_guard.STATE_PATH)
+    if power and power.get("enabled"):
+        out += ["# HELP llocket_power_on_battery 1 while the watched UPS reports it is on battery", "# TYPE llocket_power_on_battery gauge",
+                f"llocket_power_on_battery {int(bool(power.get('on_battery')))}",
+                "# HELP llocket_power_paused 1 while the worker is holding off new jobs for power", "# TYPE llocket_power_paused gauge",
+                f"llocket_power_paused {int(bool(power.get('paused')))}"]
     sizes = model_sizes()
     out += ["# HELP llocket_model_bytes Installed model size; with llocket_eval_passes_total, an estimate of "
             "memory read while generating (an upper bound when moe=\"true\")", "# TYPE llocket_model_bytes gauge"]

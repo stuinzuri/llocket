@@ -278,6 +278,26 @@ takes effect from the next job without a restart.
   tags include `engine:llama-server` and the model's `tags` (see "Tags").
   `load_duration_ns` is 0 on llama-server (start-up time is logged instead).
 
+## Power awareness (optional)
+
+The worker can hold off starting jobs while a UPS runs on battery, so the machine
+lasts longer and shuts down cleanly (a hard power-off can wedge a network mount). It
+asks a NUT server for `ups.status` over NUT's plain-text protocol (no NUT software
+needed on this machine). Off unless all of these are set, in the worker's environment:
+
+| Variable | Meaning |
+|---|---|
+| `LLOCKET_NUT_SERVER` | NUT server, `host` or `host:port` (default port 3493) |
+| `LLOCKET_NUT_UPS` | the UPS's name on that server |
+| `LLOCKET_PAUSE_ON_BATTERY` | `1` to turn it on |
+| `LLOCKET_POWER_RESUME_DELAY_S` | seconds to wait after mains returns (default 120) |
+| `LLOCKET_POWER_STATE` | where the worker keeps its state for the metrics (default `~/llocket/run/power.json`) |
+
+While `ups.status` has `OB`, nothing new starts and an idle model is unloaded; a job
+already running finishes. If the NUT server can't be reached the queue carries on, since
+a monitoring fault shouldn't stop work. Metrics: `llocket_power_on_battery` and
+`llocket_power_paused` (absent when the option is off).
+
 ## Tags
 
 Tags label jobs so results can be grouped later, for example before and

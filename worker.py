@@ -45,6 +45,7 @@ from lib import (
 import engines
 from metrics import record_outcome
 import llama_server
+import power_guard
 
 POLL_INTERVAL_SECONDS = 5
 PRUNE_INTERVAL_SECONDS = 3600
@@ -398,6 +399,10 @@ def main() -> int:
     print(f"worker started, polling every {POLL_INTERVAL_SECONDS}s (woken at once on submit), host={OLLAMA_HOST}, "
           f"retention {RETENTION_DAYS} days")
     last_prune = 0.0
+    guard = power_guard.Guard.from_env()
+    was_paused = False
+    if guard.enabled:
+        print(f"pausing new jobs while {guard.ups}@{guard.server} is on battery")
     while True:
         if time.time() - last_prune > PRUNE_INTERVAL_SECONDS:
             last_prune = time.time()
@@ -407,6 +412,21 @@ def main() -> int:
                     print(f"pruned {len(removed)} finished job(s) older than {RETENTION_DAYS} days")
             except OSError as e:
                 print(f"prune failed: {e}")
+        power = guard.check()
+        if power["enabled"]:
+            power_guard.write_state(power)
+        if power["paused"]:
+            if not was_paused:
+                print(f"UPS on battery ({power['status']}): not starting jobs until mains has been back "
+                      f"{guard.resume_delay_s:.0f}s")
+            was_paused = True
+            if manager() and manager().idle_tick():       # nothing running: let the model go, too
+                print("llama-server idle, stopped")
+            wake.wait(POLL_INTERVAL_SECONDS)
+            continue
+        if was_paused:
+            print("mains is back: starting jobs again")
+            was_paused = False
         job_dir = claim_next_job()
         if job_dir is None:
             if manager() and manager().idle_tick():
