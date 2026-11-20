@@ -56,3 +56,20 @@ def test_record_never_raises(tmp_path):
 def test_model_sizes_keep_last_good_list(monkeypatch):
     metrics._models.update(at=-1e9, rows=[("a", 1, False)])
     assert metrics.model_sizes(host="http://127.0.0.1:9", now=1e9) == [("a", 1, False)]
+
+
+def test_queue_wait_is_summed_by_lane(tmp_path, monkeypatch):
+    _no_ollama(monkeypatch)
+    q = tmp_path / "queue"
+    for st in ("queued", "running", "done", "failed"):
+        (q / st).mkdir(parents=True)
+    stats = str(tmp_path / "run" / "stats.jsonl")
+    waited = {"project": "demo", "model": "m:1", "lane": "backlog",
+              "created_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:10:00Z"}
+    metrics.record_outcome(waited, "done", 5.0, path=stats)
+    metrics.record_outcome({**waited, "started_at": "2026-01-01T00:20:00Z"}, "done", 5.0, path=stats)
+    metrics.record_outcome({"project": "demo", "model": "m:1"}, "done", 5.0, path=stats)    # no times: not counted
+    metrics._totals.reset()
+    text = metrics.render(str(q), stats)
+    assert 'llocket_job_wait_seconds_total{lane="backlog"} 1800' in text
+    assert 'llocket_job_wait_jobs_total{lane="backlog"} 2' in text and 'lane="standard"' not in text.split("wait_jobs")[1]
