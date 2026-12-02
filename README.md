@@ -256,6 +256,12 @@ takes effect from the next job without a restart.
   `sampling_options`). `num_predict` becomes `max_tokens`, `num_ctx` sets the
   server's context (it restarts if a job needs more), and `think` becomes
   `enable_thinking`. Options it can't map are logged and ignored.
+- **Samplers Ollama doesn't have:** a job's `sampling_options` (or a model's
+  `defaults`) may set DRY (`dry_multiplier`, `dry_base`, `dry_allowed_length`,
+  `dry_penalty_last_n`, `dry_sequence_breakers`) and XTC (`xtc_probability`,
+  `xtc_threshold`). Both are sent switched off (`dry_multiplier` 0,
+  `xtc_probability` 0) when nothing sets them. On Ollama these options have
+  no effect.
 - **Prompt parity:** llama-server formats the chat with the GGUF's own
   template; Ollama may use a built-in renderer that differs (a newer template
   can add instructions by default). A model's `chat_template_kwargs` are

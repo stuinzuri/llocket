@@ -194,3 +194,15 @@ def test_backends_file_changes_apply_without_restart(q, ls, tmp_path, monkeypatc
     assert worker.manager().handles("my-model")
     f.unlink()
     assert worker.manager() is None
+
+
+def test_engine_only_samplers_pass_through_and_are_off_by_default(ls):
+    body, ignored = ls.build_request(MSGS, False, {})
+    assert body["dry_multiplier"] == 0.0 and body["xtc_probability"] == 0.0     # never the server's own defaults
+    assert not {"dry_base", "dry_allowed_length", "xtc_threshold"} & set(body) and ignored == []
+    opts = {"dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 3, "dry_penalty_last_n": 2048,
+            "dry_sequence_breakers": ["\n", ":", "\""], "xtc_probability": 0.5, "xtc_threshold": 0.1}
+    body, ignored = ls.build_request(MSGS, False, opts, defaults={"dry_multiplier": 0.4, "xtc_threshold": 0.2})
+    assert {k: body[k] for k in opts} == opts and ignored == []                  # the job beats the model's defaults
+    body, _ = ls.build_request(MSGS, False, {}, defaults={"dry_multiplier": 0.4})
+    assert body["dry_multiplier"] == 0.4 and body["xtc_probability"] == 0.0     # a model default switches one on
