@@ -61,8 +61,13 @@ BACKENDS_FILE = os.environ.get("LLOCKET_BACKENDS_FILE", os.path.expanduser("~/ll
 OLLAMA_DEFAULTS = {"temperature": 0.8, "top_k": 40, "top_p": 0.9, "min_p": 0.0, "typical_p": 1.0,
                    "repeat_penalty": 1.0, "repeat_last_n": 64, "presence_penalty": 0.0,
                    "frequency_penalty": 0.0}
-# Ollama option names llama-server accepts under the same name.
-PASSTHROUGH = set(OLLAMA_DEFAULTS) | {"seed", "stop", "mirostat", "mirostat_tau", "mirostat_eta"}
+# Samplers only llama-server has (Ollama ignores these options). Sent switched off unless the
+# model's defaults or the job set them, so the server's own defaults never apply.
+ENGINE_ONLY_OFF = {"dry_multiplier": 0.0, "xtc_probability": 0.0}
+ENGINE_ONLY = set(ENGINE_ONLY_OFF) | {"dry_base", "dry_allowed_length", "dry_penalty_last_n",
+                                      "dry_sequence_breakers", "xtc_threshold"}
+# Option names llama-server accepts under the same name.
+PASSTHROUGH = set(OLLAMA_DEFAULTS) | ENGINE_ONLY | {"seed", "stop", "mirostat", "mirostat_tau", "mirostat_eta"}
 # Ollama options that are about the runner, not sampling: handled here or not applicable.
 RUNNER_OPTIONS = {"num_ctx", "num_predict", "num_gpu", "num_thread", "num_batch", "use_mmap", "keep_alive"}
 
@@ -84,7 +89,7 @@ def build_request(messages: list, think: bool, options: dict = None, defaults: d
                   template_kwargs: dict = None) -> tuple:
     """(body for /v1/chat/completions, option names that were ignored)."""
     options = dict(options or {})
-    params = {**OLLAMA_DEFAULTS, **(defaults or {})}
+    params = {**OLLAMA_DEFAULTS, **ENGINE_ONLY_OFF, **(defaults or {})}
     ignored = []
     for k, v in options.items():
         if k in PASSTHROUGH:

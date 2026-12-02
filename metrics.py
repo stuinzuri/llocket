@@ -5,8 +5,8 @@ Two sources, both cheap to read on every scrape:
 - the queue: how many jobs sit in each state directory (a directory count,
   no files read), and the queued jobs per lane;
 - the stats file: one JSON line per finished attempt, appended by the
-  worker (record_outcome), summed into counters. Labels are the job's project
-  and model only; never purposes or content.
+  worker (record_outcome), summed into counters. Labels are the job's project,
+  model and lane only; never purposes or content.
 
 The stats file lives on local disk (LLOCKET_STATS_PATH, default
 ~/llocket/run/stats.jsonl), not on the queue's share. Totals are read
@@ -38,6 +38,17 @@ COUNTERS = (  # (metric, stats field, help)
 MODELS_TTL_S = 600.0
 
 
+def _wait_s(job: dict) -> Optional[float]:
+    """Seconds the job waited in the queue (created to started), None when either time is unknown."""
+    from datetime import datetime
+    try:
+        made = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
+        began = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, AttributeError):
+        return None
+    return max(0.0, began - made)
+
+
 def record_outcome(job: dict, outcome: str, runtime_s: float, output: Optional[dict] = None,
                    path: str = None) -> None:
     """Append one attempt's outcome (done, failed or requeued): counts and
@@ -50,6 +61,9 @@ def record_outcome(job: dict, outcome: str, runtime_s: float, output: Optional[d
             "eval_tokens": out.get("eval_count") or 0, "eval_s": round(ns("eval_duration_ns"), 3),
             "passes": max(0, (out.get("eval_count") or 0) - (out.get("draft_n_accepted") or 0)),
             "backend": out.get("backend") or ""}
+    wait = _wait_s(job)
+    if wait is not None:
+        line["wait_s"] = round(wait, 3)
     try:
         path = path or STATS_PATH
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -70,6 +84,7 @@ class _Totals:
         self.offset, self.ino = 0, None
         self.finished: Dict[Tuple[str, str, str], int] = defaultdict(int)
         self.sums: Dict[Tuple[str, str], Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        self.waits: Dict[str, list] = defaultdict(lambda: [0.0, 0])      # lane -> [seconds waited, jobs]
 
     def update(self, path: str) -> None:
         try:
@@ -93,6 +108,10 @@ class _Totals:
                 s = self.sums[(r.get("project", ""), r.get("model", ""))]
                 for _m, field, _h in COUNTERS:
                     s[field] += float(r.get(field) or 0)
+                if r.get("wait_s") is not None:
+                    w = self.waits[r.get("lane") or "standard"]
+                    w[0] += float(r["wait_s"])
+                    w[1] += 1
         self.offset += end
 
 
@@ -135,7 +154,7 @@ def _count(path: str) -> int:
         return -1
 
 
-def render(queue_root: str = None, stats_path: str = None) -> str:
+def render(queue_root: str = None, stats_path: str = None, power_state: str = None) -> str:
     queue_root = queue_root or QUEUE_ROOT
     out = ["# HELP llocket_jobs Jobs in each queue state (-1: the state directory can't be read)",
            "# TYPE llocket_jobs gauge"]
@@ -166,6 +185,19 @@ def render(queue_root: str = None, stats_path: str = None) -> str:
             out += [f"# HELP {metric} {help_} (done attempts)", f"# TYPE {metric} counter"]
             out += [f"{metric}{_labels(project=p, model=m)} {round(s[field], 3)}"
                     for (p, m), s in sorted(_totals.sums.items())]
+        out += ["# HELP llocket_job_wait_seconds_total Time done jobs waited in the queue before starting, by lane "
+                "(divide by llocket_job_wait_jobs_total for the average)", "# TYPE llocket_job_wait_seconds_total counter"]
+        out += [f"llocket_job_wait_seconds_total{_labels(lane=lane)} {round(w[0], 3)}" for lane, w in sorted(_totals.waits.items())]
+        out += ["# HELP llocket_job_wait_jobs_total Done jobs counted in llocket_job_wait_seconds_total",
+                "# TYPE llocket_job_wait_jobs_total counter"]
+        out += [f"llocket_job_wait_jobs_total{_labels(lane=lane)} {w[1]}" for lane, w in sorted(_totals.waits.items())]
+    import power_guard
+    power = power_guard.read_state(path=power_state or power_guard.STATE_PATH)
+    if power and power.get("enabled"):
+        out += ["# HELP llocket_power_on_battery 1 while the watched UPS reports it is on battery", "# TYPE llocket_power_on_battery gauge",
+                f"llocket_power_on_battery {int(bool(power.get('on_battery')))}",
+                "# HELP llocket_power_paused 1 while the worker is holding off new jobs for power", "# TYPE llocket_power_paused gauge",
+                f"llocket_power_paused {int(bool(power.get('paused')))}"]
     sizes = model_sizes()
     out += ["# HELP llocket_model_bytes Installed model size; with llocket_eval_passes_total, an estimate of "
             "memory read while generating (an upper bound when moe=\"true\")", "# TYPE llocket_model_bytes gauge"]
