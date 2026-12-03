@@ -29,7 +29,10 @@ from pydantic import BaseModel
 import cluster
 import metrics
 import placement
+import api
 from api import app
+
+api.JOB_LOCK = cluster._lock          # purge never lands between a finish's write and its move
 
 metrics.EXTRA.append(cluster.runner_metrics)
 # Which jobs a host takes: earliest estimated finish across the live hosts (placement.py).

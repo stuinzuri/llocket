@@ -132,3 +132,11 @@ def test_events_and_last_contact_are_counted_per_host(c):
     assert 'llocket_runner_last_seen_seconds{host="host-b"}' in lines
     h = cluster.health()
     assert h["ok"] and set(h["runners"]) == {"host-a", "host-b"}
+
+
+def test_purge_holds_the_cluster_lock():
+    # a purge must not land between a finish's output write and its move to done/
+    import api
+    import cluster
+    import cluster_api  # noqa: F401 -- sets the lock
+    assert api.JOB_LOCK is cluster._lock

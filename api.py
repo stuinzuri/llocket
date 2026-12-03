@@ -29,6 +29,7 @@ and a slow GET /jobs also logs where the time went (listing each state
 directory vs reading job files).
 """
 
+import contextlib
 import os
 import random
 import time
@@ -111,6 +112,12 @@ def new_job_id() -> str:
     ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
     usec = int((now % 1) * 1_000_000)
     return f"{ts}-{usec:05x}{random.randrange(16 ** 3):03x}"
+
+
+# What a purge holds while it reads and rewrites a finished job's folder. A
+# worker moves its own folders under its own process, so the API alone needs
+# none; a cluster queue (cluster_api) sets the lock its runners' finish holds.
+JOB_LOCK = contextlib.nullcontext()
 
 
 def _public(job: dict) -> dict:
@@ -373,6 +380,11 @@ def cancel_job(job_id: str):
 
 @app.post("/jobs/{job_id}/purge")
 def purge_job(job_id: str):
+    with JOB_LOCK:          # a cluster's finish moves the folder: never purge in between
+        return _purge_job(job_id)
+
+
+def _purge_job(job_id: str):
     state, path = find_job_dir(job_id)
     if state is None:
         print(f"[{job_id}] purge refused: job not found", flush=True)
