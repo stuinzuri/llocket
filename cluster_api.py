@@ -28,9 +28,13 @@ from pydantic import BaseModel
 
 import cluster
 import metrics
+import placement
 from api import app
 
 metrics.EXTRA.append(cluster.runner_metrics)
+# Which jobs a host takes: earliest estimated finish across the live hosts (placement.py).
+# LLOCKET_PLACEMENT=fifo gives every host the plain queue order instead.
+PICK = None if os.environ.get("LLOCKET_PLACEMENT") == "fifo" else placement.pick_for(cluster.LAST_SEEN, cluster.LAST_MODEL)
 
 RUNNER_TOKEN = os.environ.get("LLOCKET_RUNNER_TOKEN", "")
 REAP_EVERY_S = float(os.environ.get("LLOCKET_REAP_EVERY_S", "10"))
@@ -76,7 +80,7 @@ def healthz():
 @app.post("/runner/claim")
 def runner_claim(req: Host, authorization: Optional[str] = Header(None)):
     _auth(authorization)
-    got = cluster.claim(req.host)
+    got = cluster.claim(req.host, pick=PICK)
     if got is None:
         return Response(status_code=204)
     print(f"[{got['job']['id']}] leased to {req.host}", flush=True)

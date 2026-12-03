@@ -33,6 +33,7 @@ _lock = threading.Lock()
 # Since this process started, per host: what runners did, and when each was last heard from.
 COUNTS: dict = {}          # (event, host) -> n; events: claimed, kept, dropped, failed, expired
 LAST_SEEN: dict = {}       # host -> epoch seconds
+LAST_MODEL: dict = {}      # host -> the model of the last job it took (what it most likely holds loaded)
 
 
 def _count(event: str, host: str) -> None:
@@ -113,6 +114,7 @@ def _take(job_id: str, host: str, now: float) -> Optional[Tuple[dict, dict, str]
     except (FileNotFoundError, OSError):
         return None
     token = secrets.token_hex(16)
+    LAST_MODEL[host] = job.get("model")
     job["lease"] = {"host": host, "token": token, "started_at": now_iso(), "expires": now + LEASE_S}
     job["started_at"] = now_iso()
     job["status"] = "running"

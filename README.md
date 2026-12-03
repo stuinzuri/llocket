@@ -215,10 +215,22 @@ The job in hand is kept in `LLOCKET_RUNNER_STATE`, so a restarted runner
 goes back to watching it. A finished result waits out a shared queue
 that is briefly unreachable.
 
-`cluster.claim()` takes a placement policy (`pick`), which can hold a job
-back for another host. The queue order without one is: standard lane before
-backlog, highest priority first, then oldest first. Run one API process: the
-lease changes share one lock.
+**Placement** (`placement.py`, on by default in `cluster_api`, and
+`LLOCKET_PLACEMENT=fifo` turns it off) gives each runnable job to the live
+host that would finish it soonest. Each host is described only by what it
+measured here: prompt and generation speed per model, from the jobs it
+finished. At each claim, the queue is walked in its order and each job is
+given to the host with the earliest estimated finish:
+- when the host is next free: now for the host asking, and after its running
+  job's estimated end for a busy one;
+- plus a model swap (`LLOCKET_PLACE_SWAP_S`) if it last ran another model;
+- plus the job's estimated length there.
+
+The asking host takes the jobs it won. So a job waits for a busy faster host
+only when that host would still finish it sooner. A job held for
+`LLOCKET_PLACE_HOLD_MAX_S` (30 min) goes to whoever asks. A host not heard
+from for `LLOCKET_PLACE_LIVE_S` (90 s) is left out, so its jobs go to the
+others. Run one API process: the lease changes share one lock.
 
 ## Client
 
