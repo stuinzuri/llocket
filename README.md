@@ -200,6 +200,21 @@ on its own local Llocket. Its routes sit under `/runner/` and need
   and puts the job back, or fails it outright with `retry: false`. Only the
   current lease holder can fail a job.
 
+**The runner** (`runner.py`, standard library only) is what a model host runs
+beside its own Llocket. Its LaunchDaemon template is
+`setup/com.llocket.runner.plist`, which sets `LLOCKET_CLUSTER_API` and
+`LLOCKET_RUNNER_TOKEN_FILE` (a 0600 file). It handles one job at a time:
+1. claims a job;
+2. submits it to the local Llocket with `max_attempts: 1`, since retries
+   are the shared queue's;
+3. renews the lease while the job runs;
+4. sends back the result or the failure;
+5. purges the local copy.
+
+The job in hand is kept in `LLOCKET_RUNNER_STATE`, so a restarted runner
+goes back to watching it. A finished result waits out a shared queue
+that is briefly unreachable.
+
 `cluster.claim()` takes a placement policy (`pick`), which can hold a job
 back for another host. The queue order without one is: standard lane before
 backlog, highest priority first, then oldest first. Run one API process: the
