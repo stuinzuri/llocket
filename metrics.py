@@ -36,6 +36,8 @@ COUNTERS = (  # (metric, stats field, help)
      "tokens less accepted speculative drafts"),
 )
 MODELS_TTL_S = 600.0
+# More metric lines from other parts of the same process (e.g. cluster.runner_metrics): callables -> [lines].
+EXTRA = []
 
 
 def _wait_s(job: dict) -> Optional[float]:
@@ -202,4 +204,6 @@ def render(queue_root: str = None, stats_path: str = None, power_state: str = No
     out += ["# HELP llocket_model_bytes Installed model size; with llocket_eval_passes_total, an estimate of "
             "memory read while generating (an upper bound when moe=\"true\")", "# TYPE llocket_model_bytes gauge"]
     out += [f"llocket_model_bytes{_labels(model=m, moe=str(moe).lower())} {b}" for m, b, moe in sizes]
+    for extra in EXTRA:
+        out += extra()
     return "\n".join(out) + "\n"

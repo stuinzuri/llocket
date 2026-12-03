@@ -7,6 +7,8 @@ of api:app on a queue that hosts elsewhere take jobs from.
     POST /runner/jobs/{id}/heartbeat {token} -> {held: bool}; false: the lease is lost (finishing still counts if first)
     POST /runner/jobs/{id}/result    {token, host, output} -> {accepted}; the first result is kept
     POST /runner/jobs/{id}/fail      {token, error, retry}  -> {accepted, status}
+    GET  /healthz                    -> queue writable (else 503), and each runner's last contact
+    GET  /metrics                    api.py's, plus llocket_runner_events_total and _last_seen_seconds per host
 
 Everything clients use (POST /jobs, GET /jobs/{id}, ...) is api.py's,
 unchanged. The runner routes need `Authorization: Bearer <LLOCKET_RUNNER_TOKEN>`;
@@ -25,7 +27,10 @@ from fastapi import Header, HTTPException, Response
 from pydantic import BaseModel
 
 import cluster
+import metrics
 from api import app
+
+metrics.EXTRA.append(cluster.runner_metrics)
 
 RUNNER_TOKEN = os.environ.get("LLOCKET_RUNNER_TOKEN", "")
 REAP_EVERY_S = float(os.environ.get("LLOCKET_REAP_EVERY_S", "10"))
@@ -56,6 +61,16 @@ class Failure(BaseModel):
     token: str
     error: str
     retry: bool = True
+
+
+@app.get("/healthz")
+def healthz():
+    """For a monitor: 200 while the queue can be written, 503 when it can't."""
+    h = cluster.health()
+    if not h["ok"]:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(h, status_code=503)
+    return h
 
 
 @app.post("/runner/claim")
@@ -107,12 +122,21 @@ def runner_fail(job_id: str, req: Failure, authorization: Optional[str] = Header
 
 
 def _reaper() -> None:
+    """Expired leases back to the queue; finished jobs past retention pruned
+    (there is no local worker here to do it)."""
     import time
+    from lib import prune_finished
+    last_prune = 0.0
     while True:
         time.sleep(REAP_EVERY_S)
         try:
             for job_id in cluster.reap_expired():
                 print(f"[{job_id}] lease expired, put back", flush=True)
+            if time.monotonic() - last_prune > 3600:
+                last_prune = time.monotonic()
+                gone = prune_finished()
+                if gone:
+                    print(f"pruned {len(gone)} finished job(s) past retention", flush=True)
         except Exception as e:  # noqa: BLE001 -- keep reaping
             print(f"reaper: {e}", flush=True)
 

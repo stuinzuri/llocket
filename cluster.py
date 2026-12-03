@@ -30,6 +30,17 @@ from lib import (QUEUE_ROOT, atomic_write_json, job_state, now_iso, read_json, r
 
 LEASE_S = float(os.environ.get("LLOCKET_LEASE_S", "60"))
 _lock = threading.Lock()
+# Since this process started, per host: what runners did, and when each was last heard from.
+COUNTS: dict = {}          # (event, host) -> n; events: claimed, kept, dropped, failed, expired
+LAST_SEEN: dict = {}       # host -> epoch seconds
+
+
+def _count(event: str, host: str) -> None:
+    COUNTS[(event, host)] = COUNTS.get((event, host), 0) + 1
+
+
+def _seen(host: str, now: Optional[float] = None) -> None:
+    LAST_SEEN[host] = time.time() if now is None else now
 
 
 class LeaseError(Exception):
@@ -139,6 +150,7 @@ def claim(host: str, pick: Optional[Callable[[List[dict], str], List[str]]] = No
     queue order."""
     now = time.time() if now is None else now
     with _lock:
+        _seen(host, now)
         _reap(now)
         order = queue_order()
         ids = pick(order, host) if pick else [j["id"] for j in order]
@@ -146,6 +158,7 @@ def claim(host: str, pick: Optional[Callable[[List[dict], str], List[str]]] = No
             got = _take(job_id, host, now)
             if got:
                 job, doc, token = got
+                _count("claimed", host)
                 return {"job": _record(job), "input": doc, "token": token}
     return None
 
@@ -162,6 +175,8 @@ def start(job_id: str, host: str, now: Optional[float] = None) -> dict:
         if not got:
             raise LeaseError("job is not runnable now (waiting on a dependency, or just taken)")
         job, doc, token = got
+        _seen(host, now)
+        _count("claimed", host)
         return {"job": _record(job), "input": doc, "token": token}
 
 
@@ -179,6 +194,7 @@ def heartbeat(job_id: str, token: str, now: Optional[float] = None) -> bool:
         if lease.get("token") != token or lease.get("expires", 0) < now:
             return False
         lease["expires"] = now + LEASE_S
+        _seen(lease["host"], now)
         atomic_write_json(path, "job.json", job)
         return True
 
@@ -191,7 +207,9 @@ def finish(job_id: str, token: str, host: str, output: dict) -> dict:
         if state is None:
             raise LeaseError("job not found")
         job = read_json(path, "job.json")
+        _seen(host)
         if state in ("done", "failed"):
+            _count("dropped", host)
             job.setdefault("late_results", []).append({"host": host, "at": now_iso(), "kept": False})
             atomic_write_json(path, "job.json", job)
             return {"accepted": False, "status": state, "why": f"the job is already {state}"}
@@ -200,6 +218,7 @@ def finish(job_id: str, token: str, host: str, output: dict) -> dict:
         lease = job.get("lease") or {}
         if lease.get("token") != token:            # a runner whose lease was lost, first back
             job.setdefault("late_results", []).append({"host": host, "at": now_iso(), "kept": True})
+        _count("kept", host)
         _end_lease(job, "finished" if lease.get("token") == token else "superseded")
         atomic_write_json(path, "output.json", output)
         job.update(status="done", ran_on=host, error=None, updated_at=now_iso())
@@ -218,6 +237,7 @@ def fail(job_id: str, token: str, error: str, retry: bool = True) -> dict:
         job = read_json(path, "job.json")
         if (job.get("lease") or {}).get("token") != token:
             return {"accepted": False, "status": state, "why": "lease no longer held"}
+        _count("failed", job["lease"]["host"])
         _end_lease(job, "failed")
         if retry:
             return {"accepted": True, "status": _requeue_or_fail(path, job, error)}
@@ -239,6 +259,7 @@ def _reap(now: float) -> List[str]:
         if not lease or lease.get("expires", 0) >= now:
             continue
         host = lease["host"]
+        _count("expired", host)
         _end_lease(job, "expired")
         _requeue_or_fail(path, job, f"lease expired: runner on {host} stopped renewing it")
         moved.append(job_id)
@@ -248,3 +269,28 @@ def _reap(now: float) -> List[str]:
 def reap_expired(now: Optional[float] = None) -> List[str]:
     with _lock:
         return _reap(time.time() if now is None else now)
+
+
+def runner_metrics() -> List[str]:
+    """Prometheus lines: runner events and how long since each host was heard from."""
+    out = ["# HELP llocket_runner_events_total Runner events since the API started, by host "
+           "(claimed, kept, dropped, failed, expired)", "# TYPE llocket_runner_events_total counter"]
+    out += [f'llocket_runner_events_total{{event="{e}",host="{h}"}} {n}' for (e, h), n in sorted(COUNTS.items())]
+    out += ["# HELP llocket_runner_last_seen_seconds Seconds since the runner on this host last claimed, "
+            "renewed or reported", "# TYPE llocket_runner_last_seen_seconds gauge"]
+    now = time.time()
+    out += [f'llocket_runner_last_seen_seconds{{host="{h}"}} {round(now - t, 1)}' for h, t in sorted(LAST_SEEN.items())]
+    return out
+
+
+def health() -> dict:
+    """Whether the queue can be written, and when each runner was last heard from."""
+    import tempfile
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.join(QUEUE_ROOT, ".incoming")):
+            writable = True
+    except OSError:
+        writable = False
+    now = time.time()
+    return {"ok": writable, "queue_writable": writable,
+            "runners": {h: {"last_seen_s": round(now - t, 1)} for h, t in sorted(LAST_SEEN.items())}}

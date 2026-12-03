@@ -113,3 +113,20 @@ def test_runner_routes_need_the_token(q, monkeypatch):
     with pytest.raises(HTTPException) as e:
         cluster_api.runner_start(job_id, cluster_api.Host(host="h"), authorization=auth)
     assert e.value.status_code == 409 and "done" in e.value.detail
+
+
+def test_events_and_last_contact_are_counted_per_host(c):
+    lib, cluster = c
+    make_job(lib, "20260101T000000Z-aaaa")
+    a = cluster.claim("host-a", now=1000)
+    cluster.reap_expired(now=1000 + 3 * cluster.LEASE_S)
+    b = cluster.claim("host-b")
+    cluster.finish(a["job"]["id"], a["token"], "host-a", {"content": "x"})
+    cluster.finish(b["job"]["id"], b["token"], "host-b", {"content": "y"})
+    assert cluster.COUNTS == {("claimed", "host-a"): 1, ("expired", "host-a"): 1, ("claimed", "host-b"): 1,
+                              ("kept", "host-a"): 1, ("dropped", "host-b"): 1}
+    lines = "\n".join(cluster.runner_metrics())
+    assert 'llocket_runner_events_total{event="expired",host="host-a"} 1' in lines
+    assert 'llocket_runner_last_seen_seconds{host="host-b"}' in lines
+    h = cluster.health()
+    assert h["ok"] and set(h["runners"]) == {"host-a", "host-b"}
