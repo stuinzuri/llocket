@@ -102,7 +102,9 @@ def test_runner_routes_need_the_token(q, monkeypatch):
     got = cluster_api.runner_claim(cluster_api.Host(host="h"), authorization=auth)
     assert got["input"]["messages"][0]["content"] == "hello"
     job_id, token = got["job"]["id"], got["token"]
-    assert api.get_job(job_id)["status"] == "running"                          # clients see it as before
+    seen = api.get_job(job_id)
+    assert seen["status"] == "running" and seen["lease"]["host"] == "h"         # clients see it as before
+    assert "token" not in seen["lease"] and "token" not in api.list_jobs(status="running")[0]["lease"]
     assert cluster_api.runner_heartbeat(job_id, cluster_api.Beat(token=token), authorization=auth)["held"]
     out = cluster_api.runner_result(job_id, cluster_api.Result(token=token, host="h", output={"content": "hi there"}),
                                     authorization=auth)

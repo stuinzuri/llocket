@@ -113,6 +113,14 @@ def new_job_id() -> str:
     return f"{ts}-{usec:05x}{random.randrange(16 ** 3):03x}"
 
 
+def _public(job: dict) -> dict:
+    """A job record as clients see it: a runner's lease token is the runner's alone."""
+    lease = job.get("lease")
+    if isinstance(lease, dict) and "token" in lease:
+        job = {**job, "lease": {k: v for k, v in lease.items() if k != "token"}}
+    return job
+
+
 def find_job_dir(job_id: str):
     """Returns (state, path) for a job id, or (None, None) if not found."""
     return job_state(job_id)
@@ -263,7 +271,7 @@ def get_job(job_id: str, wait: float = 0, status: Optional[str] = None):
             raise HTTPException(status_code=404, detail="job not found")
 
     job = read_json(path, "job.json")
-    result = dict(job)
+    result = _public(dict(job))
     # Directory location is authoritative, not job.json's own "status" field
     # -- the worker only rewrites that field at completion, not at claim
     # time, so a running job's job.json can still say "queued" for its
@@ -322,7 +330,7 @@ def list_jobs(project: Optional[str] = None, status: Optional[str] = None, lane:
                 job["fingerprint"] = job_fingerprint(os.path.join(state_dir, job_id))   # queued before fingerprints
             if state == "queued" and job.get("depends_on"):
                 job["waiting_on"] = waiting_on(job)
-            jobs.append(job)
+            jobs.append(_public(job))
         timing.append((state, len(names), read, t1 - t0, time.monotonic() - t1))
     if time.monotonic() - started >= TIMING_LOG_S:
         parts = ", ".join(f"{st} {n} listed/{r} read {ls:.3f}s+{rd:.3f}s" for st, n, r, ls, rd in timing)
