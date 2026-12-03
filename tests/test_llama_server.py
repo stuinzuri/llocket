@@ -113,6 +113,10 @@ def test_manager_starts_calls_and_stops(ls, tmp_path, fake_ollama, monkeypatch):
     assert out["prompt_eval_duration"] == 50_000_000 and out["eval_duration"] == 70_000_000
     assert (out["draft_n"], out["draft_n_accepted"]) == (6, 4)
 
+    with pytest.raises(ls.Stopped):                            # the caller gave up: stream closed
+        ls.call(m.port, body, should_stop=lambda: True)
+    assert ls.call(m.port, body, should_stop=lambda: False)["done_reason"] == "stop"
+
     assert m.ensure("my-model", 16384) > 0                     # bigger context: restarted
     assert len(rec.read_text().splitlines()) == 2
     m.last_used -= 601

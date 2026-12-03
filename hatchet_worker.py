@@ -1,0 +1,219 @@
+"""A Hatchet worker for a model host: runs chat requests on the host's
+llama-server (or Ollama, for models the backends file doesn't list) as the
+task `llm-generate`, one at a time.
+
+Callers trigger `llm-generate` (directly, or as a child run of their own
+workflows) and get the reply back as the run's output. Hatchet does the
+queueing: which host, in what order (the run's priority), and when (a free
+worker pulls the next run). This module only runs the model.
+
+Needs Python 3.11+ and hatchet-sdk (requirements-hatchet.txt), in its own
+environment; the rest of llocket stays stdlib-only.
+
+Settings (environment):
+
+    HATCHET_CLIENT_TOKEN_FILE   file holding the worker's API token (0600)
+    HATCHET_CLIENT_HOST_PORT    the engine's gRPC address, host:port
+    HATCHET_CLIENT_SERVER_URL   the engine's REST address (pausing on battery)
+    HATCHET_CLIENT_TLS_STRATEGY none on a trusted LAN
+    LLOCKET_WORKER_NAME         this worker's name (default: the hostname)
+    LLOCKET_WORKER_LABELS       extra labels as JSON, e.g. {"memory_gb": 64}
+    LLOCKET_MAX_RUN_S           longest one run may take (default 6 h)
+    LLOCKET_MAX_WAIT_S          longest a run may wait for a host (default 47 h;
+                                keep it under the engine's retention)
+    LLOCKET_NUT_SERVER, LLOCKET_NUT_UPS, LLOCKET_PAUSE_ON_BATTERY
+                                as for worker.py: pause while on battery
+
+Labels: `host` (the worker name), every model the backends file serves as
+`model:<name>` = 1, and LLOCKET_WORKER_LABELS. A caller steers a run with
+desired_worker_labels (a preference unless marked required).
+
+Input (GenerateInput): model, messages (Ollama /api/chat shape), think,
+options (Ollama options: temperature, num_ctx, num_predict, ...),
+max_runtime_s. Output: the reply in Ollama's /api/chat shape (message,
+done_reason, token counts, durations in ns) plus backend, engine_version and
+worker. Content lives in Hatchet only as long as its retention allows.
+
+A cancelled run stops generating: the stream to llama-server is closed.
+(On Ollama, the call runs to its end and the result is dropped.)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from datetime import timedelta
+from typing import Any, Optional
+
+from hatchet_sdk import Context, Hatchet
+from hatchet_sdk.types.labels import WorkerLabel
+from pydantic import BaseModel, Field
+
+import engines
+import llama_server
+import power_guard
+from lib import OLLAMA_HOST, call_ollama
+
+TASK_NAME = "llm-generate"
+WORKER_NAME = os.environ.get("LLOCKET_WORKER_NAME") or socket.gethostname().split(".")[0]
+MAX_RUN_S = float(os.environ.get("LLOCKET_MAX_RUN_S", 6 * 3600))
+MAX_WAIT_S = float(os.environ.get("LLOCKET_MAX_WAIT_S", 47 * 3600))
+IDLE_CHECK_S = 30
+POWER_CHECK_S = 15
+
+
+class GenerateInput(BaseModel):
+    model: str
+    messages: list[dict[str, Any]]
+    think: bool = False
+    options: dict[str, Any] = Field(default_factory=dict)
+    max_runtime_s: Optional[float] = None
+
+
+def _token_from_file() -> None:
+    path = os.environ.get("HATCHET_CLIENT_TOKEN_FILE")
+    if path and not os.environ.get("HATCHET_CLIENT_TOKEN"):
+        with open(os.path.expanduser(path)) as f:
+            os.environ["HATCHET_CLIENT_TOKEN"] = f.read().strip()
+
+
+_token_from_file()
+hatchet = Hatchet()
+
+_lock = threading.Lock()          # one model call at a time, and the idle check
+_manager: Optional[llama_server.Manager] = None
+_backends_mtime = -1.0
+
+
+def manager() -> Optional[llama_server.Manager]:
+    """The llama-server manager, re-read when the backends file changes."""
+    global _manager, _backends_mtime
+    try:
+        mtime = os.stat(llama_server.BACKENDS_FILE).st_mtime
+    except OSError:
+        mtime = 0.0
+    if mtime != _backends_mtime:
+        if _manager:
+            _manager.stop()
+        cfg = llama_server.load_config() if mtime else {}
+        _manager = llama_server.Manager(cfg, OLLAMA_HOST) if cfg.get("models") else None
+        _backends_mtime = mtime
+    return _manager
+
+
+def run_model(inp: GenerateInput, should_stop) -> dict:
+    """The chat on llama-server when the backends file lists the model (text
+    only), else on Ollama; llama-server failing to start falls back to Ollama."""
+    mgr = manager()
+    max_runtime = inp.max_runtime_s or None
+    if mgr and mgr.handles(inp.model) and llama_server.supports(inp.messages):
+        try:
+            mgr.ensure(inp.model, inp.options.get("num_ctx") or 0)
+        except (llama_server.BackendUnavailable, OSError, ValueError) as e:
+            print(f"llama-server unavailable ({e}); using ollama", flush=True)
+            mgr.stop()
+        else:
+            mc = mgr.model_config(inp.model)
+            body, _ = llama_server.build_request(inp.messages, inp.think, inp.options, mc.get("defaults"),
+                                                 mc.get("chat_template_kwargs"))
+            try:
+                result = llama_server.call(mgr.port, body, max_runtime=max_runtime, should_stop=should_stop)
+            finally:
+                mgr.touch()
+            result["backend"] = "llama-server"
+            result["engine_version"] = engines.engine_version("llama-server", OLLAMA_HOST, mgr.config.get("binary"))
+            return result
+    if mgr:
+        mgr.stop()  # free its memory before Ollama loads a model
+    result = call_ollama(OLLAMA_HOST, inp.model, inp.messages, think=inp.think, options=inp.options or None,
+                         **({"max_runtime": max_runtime} if max_runtime else {}))
+    result["backend"] = "ollama"
+    result["engine_version"] = engines.engine_version("ollama", OLLAMA_HOST)
+    return result
+
+
+@hatchet.task(
+    name=TASK_NAME,
+    input_validator=GenerateInput,
+    execution_timeout=timedelta(seconds=MAX_RUN_S),
+    schedule_timeout=timedelta(seconds=MAX_WAIT_S),
+    retries=1,
+)
+def llm_generate(inp: GenerateInput, ctx: Context) -> dict:
+    t0 = time.monotonic()
+    with _lock:
+        result = run_model(inp, should_stop=lambda: ctx.is_cancelled)
+    result["worker"] = WORKER_NAME
+    # Metadata only: never the messages or the reply.
+    print(f"{ctx.workflow_run_id}: {inp.model} on {result['backend']}, "
+          f"{result.get('prompt_eval_count')}+{result.get('eval_count')} tokens, "
+          f"{time.monotonic() - t0:.0f}s", flush=True)
+    return result
+
+
+def labels() -> list[WorkerLabel]:
+    out = {"host": WORKER_NAME}
+    mgr = manager()
+    for model in sorted((mgr.config.get("models") or {}) if mgr else {}):
+        out[f"model:{model}"] = 1
+    out.update(json.loads(os.environ.get("LLOCKET_WORKER_LABELS") or "{}"))
+    return [WorkerLabel(key=k, value=v) for k, v in out.items()]
+
+
+def idle_loop() -> None:
+    """Stop an idle llama-server, so its memory is free between bursts."""
+    while True:
+        time.sleep(IDLE_CHECK_S)
+        if _lock.acquire(blocking=False):
+            try:
+                mgr = manager()
+                if mgr and mgr.idle_tick():
+                    print("llama-server idle, stopped", flush=True)
+            finally:
+                _lock.release()
+
+
+def _my_worker_ids() -> list:
+    """This worker's id in the engine: by name, ignoring past (inactive) ones."""
+    return [w.metadata.id for w in hatchet.workers.list()
+            if w.name == WORKER_NAME and not str(w.status).upper().endswith("INACTIVE")]
+
+
+def power_loop(guard: power_guard.Guard) -> None:
+    """Pause the worker in Hatchet while the UPS is on battery: a running
+    call finishes, no new one starts."""
+    paused = False
+    while True:
+        power = guard.check()
+        power_guard.write_state(power)
+        if power["paused"] != paused:
+            try:
+                for wid in _my_worker_ids():
+                    (hatchet.workers.pause if power["paused"] else hatchet.workers.unpause)(wid)
+                paused = power["paused"]
+                print(("UPS on battery: worker paused" if paused else "mains is back: worker resumed"), flush=True)
+            except Exception as e:  # the engine may be unreachable; try again next round
+                print(f"could not {'pause' if power['paused'] else 'resume'} the worker: {e}", flush=True)
+        time.sleep(POWER_CHECK_S)
+
+
+def main() -> None:
+    mgr = manager()
+    if mgr and mgr.reap_stale():
+        print("stopped a llama-server left running by a previous worker", flush=True)
+    threading.Thread(target=idle_loop, daemon=True).start()
+    guard = power_guard.Guard.from_env()
+    if guard.enabled:
+        threading.Thread(target=power_loop, args=(guard,), daemon=True).start()
+    worker = hatchet.worker(WORKER_NAME, slots=1, labels=labels(), workflows=[llm_generate])
+    print(f"hatchet worker {WORKER_NAME}: {TASK_NAME}, 1 slot, models: "
+          f"{', '.join(sorted(mgr.config['models'])) if mgr else 'ollama only'}", flush=True)
+    worker.start()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

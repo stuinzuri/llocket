@@ -76,6 +76,11 @@ class BackendUnavailable(Exception):
     """llama-server couldn't be started; the caller should use Ollama instead."""
 
 
+class Stopped(Exception):
+    """The caller's should_stop() said to give up; the stream was closed,
+    which makes llama-server cancel the generation."""
+
+
 def load_config(path: str = BACKENDS_FILE) -> dict:
     """The llama_server section of the backends file, or {} if there is none."""
     try:
@@ -109,11 +114,14 @@ def supports(messages: list) -> bool:
     return not any(m.get("images") for m in messages)
 
 
-def call(port: int, body: dict, stall_timeout: float = 600.0, max_runtime: float = None) -> dict:
+def call(port: int, body: dict, stall_timeout: float = 600.0, max_runtime: float = None,
+         should_stop=None) -> dict:
     """Stream a chat from llama-server and return it shaped like Ollama's
     non-streaming /api/chat reply (durations in ns), plus draft_n /
     draft_n_accepted when speculative decoding ran. Raises the same
-    exceptions as lib.call_ollama for the worker to handle the same way."""
+    exceptions as lib.call_ollama for the worker to handle the same way.
+    should_stop, if given, is called for every streamed chunk; when it
+    returns True the call raises Stopped."""
     from lib import RuntimeLimitExceeded
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
@@ -125,6 +133,8 @@ def call(port: int, body: dict, stall_timeout: float = 600.0, max_runtime: float
             for raw in resp:
                 if max_runtime and time.monotonic() - started > max_runtime:
                     raise RuntimeLimitExceeded(f"stopped after {max_runtime:.0f}s (the job's max_runtime_s)")
+                if should_stop is not None and should_stop():
+                    raise Stopped("stopped by the caller")
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue

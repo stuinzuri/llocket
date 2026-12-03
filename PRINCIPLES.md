@@ -30,6 +30,10 @@ lives in git.
   recorded and dropped, never written over the kept output.
 - **A running job is never preempted.** Cancelling works on queued jobs only;
   lanes and runtime caps bound the wait instead.
+- **Under Hatchet, the engine schedules.** `hatchet_worker.py` runs one
+  model call at a time for whatever run Hatchet hands it; queueing, order,
+  priority, retries and cancelling are Hatchet's. A cancelled run stops
+  generating at once (the stream is closed), unlike a running queue job.
 
 ## Content
 
