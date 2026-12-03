@@ -23,6 +23,11 @@ lives in git.
 - **Crash recovery is the normal path.** A restart and a crash run the same
   code: an orphaned running job is requeued with its attempt counted, or
   failed once the cap is hit.
+- **A remote runner holds a lease, and the first result wins.** A job taken
+  over HTTP (`cluster.py`) is the runner's while it renews its lease; an
+  expired lease puts the job back like an orphan. A result from a runner
+  that lost its lease still counts if it is the first; any later one is
+  recorded and dropped, never written over the kept output.
 - **A running job is never preempted.** Cancelling works on queued jobs only;
   lanes and runtime caps bound the wait instead.
 

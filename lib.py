@@ -263,6 +263,27 @@ def substitute_outputs(messages: list, outputs: dict) -> list:
     return out
 
 
+def resolve_dependencies(job: dict, messages: list) -> list:
+    """Substitute {{output:<id>}} placeholders with the dependencies' output
+    content. Records what was substituted in job['resolved_dependencies']."""
+    deps = job.get("depends_on") or []
+    if not deps:
+        return messages
+    outputs = {}
+    for d in deps:
+        state, path = job_state(d)
+        if state != "done":
+            raise RuntimeError(f"dependency {d} is {state or 'missing'} at claim time")
+        out = read_json(path, "output.json")
+        if out.get("content_purged"):
+            purged_at = read_json(path, "job.json").get("content_purged_at", "?")
+            raise RuntimeError(f"dependency {d}'s output was purged (at {purged_at}) before this job "
+                               "ran -- its client purged it too early; resubmit the dependency")
+        outputs[d] = out.get("content", "")
+    job["resolved_dependencies"] = {d: len(v) for d, v in outputs.items()}
+    return substitute_outputs(messages, outputs)
+
+
 def prune_finished(retention_days: float = RETENTION_DAYS, now: float = None) -> list:
     """Remove done/ and failed/ jobs whose last update is older than
     retention_days. Returns the removed job ids."""

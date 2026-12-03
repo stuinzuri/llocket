@@ -173,6 +173,38 @@ Two identical submissions in the same instant can still both be queued.
 `GET /jobs?lane=backlog` lists one lane. `job.json` records `lane`,
 `max_runtime_s` (the effective limit, or null) and `dedupe_key`.
 
+## Remote runners (several hosts, one queue)
+
+One queue can feed model hosts elsewhere. Run `cluster_api:app` in place of
+`api:app` on the host that keeps the queue: clients use the same API as
+before. Each model host runs a runner that takes jobs over HTTP and runs them
+on its own local Llocket. Its routes sit under `/runner/` and need
+`Authorization: Bearer $LLOCKET_RUNNER_TOKEN`:
+
+- `POST /runner/claim {host}` takes the next runnable job, leased to that
+  host. The reply has its input with `{{output:<id>}}` placeholders filled
+  and a lease token; a `204` means nothing is runnable for that host.
+  `POST /runner/jobs/{id}/start {host}` leases one named job instead, for a
+  scheduler that has already picked the host.
+- `POST /runner/jobs/{id}/heartbeat {token}` renews the lease, every
+  `LLOCKET_LEASE_S / 3` or so (60 s by default).
+- A lease that isn't renewed expires. The job goes back to `queued/`, with
+  the attempt counted as for a worker restart, and any runner may take it.
+- `POST /runner/jobs/{id}/result {token, host, output}` ends the job.
+  **The first result wins:** a runner that lost its lease, for example
+  because its host dropped off the network but kept working, may still send
+  its result. The first one for a job is kept, from whichever runner. Later
+  ones are dropped and recorded in `job.json` (`late_results`), and
+  `ran_on` names the host whose result was kept.
+- `POST /runner/jobs/{id}/fail {token, error, retry}` counts the attempt
+  and puts the job back, or fails it outright with `retry: false`. Only the
+  current lease holder can fail a job.
+
+`cluster.claim()` takes a placement policy (`pick`), which can hold a job
+back for another host. The queue order without one is: standard lane before
+backlog, highest priority first, then oldest first. Run one API process: the
+lease changes share one lock.
+
 ## Client
 
 `llocketclient.py` -- stdlib-only client + CLI (`submit`, `job`, `jobs`,
