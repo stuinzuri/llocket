@@ -35,7 +35,7 @@ desired_worker_labels (a preference unless marked required).
 
 Input (GenerateInput): model, messages (Ollama /api/chat shape), think,
 options (Ollama options: temperature, num_ctx, num_predict, ...),
-max_runtime_s. Output: the reply in Ollama's /api/chat shape (message,
+max_runtime_s, and project (an optional label for the metrics). Output: the reply in Ollama's /api/chat shape (message,
 done_reason, token counts, durations in ns) plus backend, engine_version and
 worker. Content lives in Hatchet only as long as its retention allows.
 
@@ -60,6 +60,7 @@ from pydantic import BaseModel, Field
 
 import engines
 import llama_server
+import metrics
 import power_guard
 from lib import OLLAMA_HOST, call_ollama
 
@@ -77,6 +78,7 @@ class GenerateInput(BaseModel):
     think: bool = False
     options: dict[str, Any] = Field(default_factory=dict)
     max_runtime_s: Optional[float] = None
+    project: str = ""
 
 
 def _token_from_file() -> None:
@@ -152,9 +154,20 @@ def run_model(inp: GenerateInput, should_stop) -> dict:
 )
 def llm_generate(inp: GenerateInput, ctx: Context) -> dict:
     t0 = time.monotonic()
-    with _lock:
-        result = run_model(inp, should_stop=lambda: ctx.is_cancelled)
+    job = {"project": inp.project, "model": inp.model, "lane": "hatchet"}
+    try:
+        with _lock:
+            result = run_model(inp, should_stop=lambda: ctx.is_cancelled)
+    except BaseException:
+        metrics.record_outcome(job, "failed", time.monotonic() - t0)
+        raise
     result["worker"] = WORKER_NAME
+    # Counts and timings into Llocket's stats file, so the host's Llocket API
+    # serves them at /metrics as for its own jobs (tokens, speeds, busy time).
+    metrics.record_outcome(job, "done", time.monotonic() - t0, {
+        "prompt_eval_count": result.get("prompt_eval_count"), "eval_count": result.get("eval_count"),
+        "prompt_eval_duration_ns": result.get("prompt_eval_duration"), "eval_duration_ns": result.get("eval_duration"),
+        "draft_n_accepted": result.get("draft_n_accepted"), "backend": result.get("backend")})
     # Metadata only: never the messages or the reply.
     print(f"{ctx.workflow_run_id}: {inp.model} on {result['backend']}, "
           f"{result.get('prompt_eval_count')}+{result.get('eval_count')} tokens, "
