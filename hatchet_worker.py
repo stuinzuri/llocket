@@ -23,6 +23,11 @@ Settings (environment):
                                 keep it under the engine's retention)
     LLOCKET_NUT_SERVER, LLOCKET_NUT_UPS, LLOCKET_PAUSE_ON_BATTERY
                                 as for worker.py: pause while on battery
+    HATCHET_CLIENT_WORKER_HEALTHCHECK_ENABLED, _PORT
+                                the SDK's health endpoint: on by default here,
+                                port 8001. GET /health (200 while connected)
+                                and /metrics (Prometheus:
+                                hatchet_worker_listener_health, used slots)
 
 Labels: `host` (the worker name), every model the backends file serves as
 `model:<name>` = 1, and LLOCKET_WORKER_LABELS. A caller steers a run with
@@ -82,6 +87,8 @@ def _token_from_file() -> None:
 
 
 _token_from_file()
+# A model host is watched from outside: serve /health and /metrics unless told not to.
+os.environ.setdefault("HATCHET_CLIENT_WORKER_HEALTHCHECK_ENABLED", "true")
 hatchet = Hatchet()
 
 _lock = threading.Lock()          # one model call at a time, and the idle check
