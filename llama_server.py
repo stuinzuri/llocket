@@ -45,6 +45,7 @@ cleans up one it left behind)."""
 
 from __future__ import annotations  # this account runs Python 3.9
 
+import contextlib
 import json
 import os
 import signal
@@ -120,16 +121,20 @@ def call(port: int, body: dict, stall_timeout: float = 600.0, max_runtime: float
     non-streaming /api/chat reply (durations in ns), plus draft_n /
     draft_n_accepted when speculative decoding ran. Raises the same
     exceptions as lib.call_ollama for the worker to handle the same way.
-    should_stop, if given, is called for every streamed chunk; when it
-    returns True the call raises Stopped."""
-    from lib import RuntimeLimitExceeded
+    should_stop, if given, is asked for every streamed chunk and, through
+    lib.StopWatch, every STOP_POLL_S while nothing streams (the prompt being
+    read); when it returns True the connection is shut down (llama-server
+    cancels the generation) and the call raises Stopped."""
+    from lib import RuntimeLimitExceeded, StopWatch
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     started = time.monotonic()
     timeout = min(stall_timeout, max_runtime) if max_runtime else stall_timeout
     content, thinking, finish, timings = [], [], None, {}
+    watch = StopWatch(should_stop) if should_stop is not None else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with (watch or contextlib.nullcontext()), \
+                (watch.open if watch else urllib.request.urlopen)(req, timeout=timeout) as resp:
             for raw in resp:
                 if max_runtime and time.monotonic() - started > max_runtime:
                     raise RuntimeLimitExceeded(f"stopped after {max_runtime:.0f}s (the job's max_runtime_s)")
@@ -150,10 +155,16 @@ def call(port: int, body: dict, stall_timeout: float = 600.0, max_runtime: float
                     thinking.append(delta.get("reasoning_content") or "")
                     finish = ch.get("finish_reason") or finish
                 timings = obj.get("timings") or timings
-    except OSError as e:  # URLError and TimeoutError are OSErrors
+    except Exception as e:  # noqa: BLE001 -- whatever the shut-down socket made the read raise
+        if watch is not None and watch.stopped:
+            raise Stopped("stopped by the caller") from e
+        if not isinstance(e, OSError):  # URLError and TimeoutError are OSErrors
+            raise
         if max_runtime and time.monotonic() - started >= max_runtime - 1:
             raise RuntimeLimitExceeded(f"stopped after {max_runtime:.0f}s (the job's max_runtime_s)") from e
         raise
+    if watch is not None and watch.stopped:  # stopped as the stream ended: the reply may be cut short
+        raise Stopped("stopped by the caller")
     ms = 1_000_000
     out = {
         "message": {"content": "".join(content), "thinking": "".join(thinking) or None},

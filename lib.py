@@ -11,6 +11,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -93,6 +95,7 @@ def call_ollama(
     options: dict = None,
     stall_timeout: float = 600.0,
     max_runtime: float = None,
+    should_stop=None,
 ) -> dict:
     """Streaming chat call -- NOT the non-streaming form this started as.
     A real job can run tens of minutes to over an hour; a single
@@ -124,7 +127,13 @@ def call_ollama(
 
     `max_runtime` (seconds, None = no limit) caps the whole call, model
     load included: past it the stream is closed (Ollama stops generating)
-    and RuntimeLimitExceeded is raised."""
+    and RuntimeLimitExceeded is raised.
+
+    `should_stop` (a zero-argument callable, None = never) is asked every
+    STOP_POLL_S from the moment the request is sent, so also while the
+    model loads and reads the prompt with nothing streamed yet. When it
+    returns True the connection is shut down (Ollama stops generating) and
+    llama_server.Stopped is raised, as llama_server.call does."""
     payload = {"model": model, "messages": messages, "stream": True, "think": think}
     if options:
         payload["options"] = options
@@ -135,6 +144,8 @@ def call_ollama(
 
     started = time.monotonic()
     timeout = min(stall_timeout, max_runtime) if max_runtime else stall_timeout
+    if should_stop is not None:
+        return _stoppable(req, timeout, started, max_runtime, should_stop)
     try:
         return _stream_chat(req, timeout, started, max_runtime)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -144,14 +155,110 @@ def call_ollama(
         raise
 
 
-def _stream_chat(req, timeout: float, started: float, max_runtime) -> dict:
+# How often should_stop is asked while a call runs.
+STOP_POLL_S = 0.5
+
+
+class StopWatch:
+    """Lets a streaming HTTP call be stopped at any moment, waiting for the
+    first byte included. Open the request with .open (urllib's own handling:
+    proxies, errors, responses), inside `with` the watch: a thread asks
+    should_stop() every STOP_POLL_S and, when it returns True, shuts the
+    call's socket down. Unlike close(), shutdown wakes a recv() blocked in
+    another thread (it returns end-of-stream) on Linux and macOS alike, and
+    the server sees the connection end at once. The read then ends or
+    raises; the caller checks .stopped and raises llama_server.Stopped."""
+
+    def __init__(self, should_stop):
+        self.should_stop = should_stop
+        self.stopped = False
+        self._sock = None
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._thread = None
+        import http.client
+
+        watch = self
+
+        class Conn(http.client.HTTPConnection):
+            def connect(self):
+                super().connect()
+                watch._attach(self.sock)
+
+        class Handler(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(Conn, req)
+
+        self.open = urllib.request.build_opener(Handler).open
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._watch, name="llocket-stop-watch", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
+        self._thread.join()
+        return False
+
+    def _watch(self) -> None:
+        while not self._done.wait(STOP_POLL_S):
+            try:
+                stop = self.should_stop()
+            except Exception:  # noqa: BLE001 -- a broken check never stops a call
+                stop = False
+            if stop:
+                with self._lock:
+                    self.stopped = True
+                    self._shut()
+                return
+
+    def _attach(self, sock) -> None:
+        with self._lock:
+            self._sock = sock
+            if self.stopped:
+                self._shut()
+
+    def _shut(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed
+
+
+def _stoppable(req, timeout: float, started: float, max_runtime, should_stop) -> dict:
+    from llama_server import Stopped
+    try:
+        with StopWatch(should_stop) as watch:
+            try:
+                result = _stream_chat(req, timeout, started, max_runtime, watch.open, should_stop)
+            except Exception as e:  # noqa: BLE001 -- whatever the shut-down socket made the read raise
+                if watch.stopped:
+                    raise Stopped("stopped by the caller") from e
+                raise
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        if max_runtime and time.monotonic() - started >= max_runtime - 1:
+            raise RuntimeLimitExceeded(f"stopped after {max_runtime:.0f}s (the job's max_runtime_s)") from e
+        raise
+    if watch.stopped:  # stopped as the stream ended: the reply may be cut short
+        raise Stopped("stopped by the caller")
+    return result
+
+
+def _stream_chat(req, timeout: float, started: float, max_runtime, open_url=None, should_stop=None) -> dict:
     content_parts = []
     thinking_parts = []
     final: dict = {}
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    if open_url is None:
+        open_url = urllib.request.urlopen
+    with open_url(req, timeout=timeout) as resp:
         for line in resp:
             if max_runtime and time.monotonic() - started > max_runtime:
                 raise RuntimeLimitExceeded(f"stopped after {max_runtime:.0f}s (the job's max_runtime_s)")
+            if should_stop is not None and should_stop():
+                from llama_server import Stopped
+                raise Stopped("stopped by the caller")
             line = line.strip()
             if not line:
                 continue

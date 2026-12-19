@@ -48,8 +48,10 @@ max_runtime_s, and project (an optional label for the metrics). Output: the repl
 done_reason, token counts, durations in ns) plus backend, engine_version and
 worker. Content lives in Hatchet only as long as its retention allows.
 
-A cancelled run stops generating: the stream to llama-server is closed.
-(On Ollama, the call runs to its end and the result is dropped.)
+A cancelled run stops generating on either backend: the connection to
+llama-server or Ollama is closed, also while the model is still loading or
+reading the prompt (on Ollama, within STOP_POLL_S), and the slot is free for
+the next run.
 
 A finished result is kept on disk (result_keep.py) before it is returned,
 filed by the task run's id and a hash of its input: if the result never
@@ -159,7 +161,7 @@ def run_model(inp: GenerateInput, should_stop) -> dict:
     if mgr:
         mgr.stop()  # free its memory before Ollama loads a model
     result = call_ollama(OLLAMA_HOST, inp.model, inp.messages, think=inp.think, options=inp.options or None,
-                         **({"max_runtime": max_runtime} if max_runtime else {}))
+                         should_stop=should_stop, **({"max_runtime": max_runtime} if max_runtime else {}))
     result["backend"] = "ollama"
     result["engine_version"] = engines.engine_version("ollama", OLLAMA_HOST)
     return result
