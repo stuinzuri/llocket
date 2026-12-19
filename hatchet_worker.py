@@ -25,6 +25,11 @@ Settings (environment):
                                 the call runs its timeout is kept this far ahead
     LLOCKET_MAX_WAIT_S          longest a run may wait for a host (default 47 h;
                                 keep it under the engine's retention)
+    LLOCKET_KEEP_DIR            where finished results are kept for a retry of
+                                the same run (default ~/llocket/run/keep)
+    LLOCKET_KEEP_S              how long a finished result is kept (default 24 h;
+                                0 turns keeping off)
+    LLOCKET_KEEP_MAX            most results kept, newest first (default 200)
     LLOCKET_NUT_SERVER, LLOCKET_NUT_UPS, LLOCKET_PAUSE_ON_BATTERY
                                 as for worker.py: pause while on battery
     HATCHET_CLIENT_WORKER_HEALTHCHECK_ENABLED, _PORT
@@ -45,6 +50,12 @@ worker. Content lives in Hatchet only as long as its retention allows.
 
 A cancelled run stops generating: the stream to llama-server is closed.
 (On Ollama, the call runs to its end and the result is dropped.)
+
+A finished result is kept on disk (result_keep.py) before it is returned,
+filed by the task run's id and a hash of its input: if the result never
+reaches the engine and the engine retries the run, the retry is answered
+from the keep without calling the model. A new run with the same input
+always calls the model.
 """
 
 from __future__ import annotations
@@ -67,6 +78,7 @@ import keepalive
 import llama_server
 import metrics
 import power_guard
+import result_keep
 from lib import OLLAMA_HOST, call_ollama
 
 TASK_NAME = "llm-generate"
@@ -100,6 +112,7 @@ _token_from_file()
 os.environ.setdefault("HATCHET_CLIENT_WORKER_HEALTHCHECK_ENABLED", "true")
 hatchet = Hatchet()
 
+keep = result_keep.Keep()
 _lock = threading.Lock()          # one model call at a time, and the idle check
 _manager: Optional[llama_server.Manager] = None
 _backends_mtime = -1.0
@@ -163,6 +176,15 @@ def run_model(inp: GenerateInput, should_stop) -> dict:
 )
 def llm_generate(inp: GenerateInput, ctx: Context) -> dict:
     t0 = time.monotonic()
+    # The task run's external id is the same on every retry of this run (only
+    # retry_count changes), so only a retry of this same run can hit the keep.
+    run_id = ctx.task_run_id or ctx.workflow_run_id
+    request = inp.model_dump(mode="json")
+    kept = keep.get(run_id, request)
+    if kept is not None:
+        print(f"{ctx.workflow_run_id}: attempt {ctx.attempt_number} answered from the result kept "
+              f"for {run_id} ({inp.model})", flush=True)
+        return kept
     job = {"project": inp.project, "model": inp.model, "lane": "hatchet"}
     alive = keepalive.Keepalive(lambda s: ctx.refresh_timeout(timedelta(seconds=s)), STALL_S, MAX_RUN_S,
                                 every_s=KEEPALIVE_EVERY_S)
@@ -179,6 +201,9 @@ def llm_generate(inp: GenerateInput, ctx: Context) -> dict:
         "prompt_eval_count": result.get("prompt_eval_count"), "eval_count": result.get("eval_count"),
         "prompt_eval_duration_ns": result.get("prompt_eval_duration"), "eval_duration_ns": result.get("eval_duration"),
         "draft_n_accepted": result.get("draft_n_accepted"), "backend": result.get("backend")})
+    # Kept before it is returned, so a retry of this run finds it if delivery fails.
+    if not ctx.is_cancelled:
+        keep.put(run_id, request, result)
     # Metadata only: never the messages or the reply.
     print(f"{ctx.workflow_run_id}: {inp.model} on {result['backend']}, "
           f"{result.get('prompt_eval_count')}+{result.get('eval_count')} tokens, "
@@ -233,6 +258,7 @@ def power_loop(guard: power_guard.Guard) -> None:
 
 
 def main() -> None:
+    keep.prune()
     mgr = manager()
     if mgr and mgr.reap_stale():
         print("stopped a llama-server left running by a previous worker", flush=True)

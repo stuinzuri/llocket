@@ -39,6 +39,13 @@ lives in git.
   worker stopped working on (the worker died, or its result never reached
   the engine) times out within that window and is retried, never holding the
   host's slot until the longest run's limit.
+- **A finished result is kept, so a retried run costs nothing.** The Hatchet
+  worker writes each finished result to disk before returning it
+  (`result_keep.py`, `LLOCKET_KEEP_S`, 24 h by default), filed by the task
+  run's id and a hash of its input; a retry of that same run is answered from
+  it without calling the model. A new run asking the same thing always calls
+  the model. Only successful results are kept, and the engine still decides
+  everything: nothing is re-sent behind its back.
 
 ## Content
 
