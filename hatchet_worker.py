@@ -19,6 +19,10 @@ Settings (environment):
     LLOCKET_WORKER_NAME         this worker's name (default: the hostname)
     LLOCKET_WORKER_LABELS       extra labels as JSON, e.g. {"memory_gb": 64}
     LLOCKET_MAX_RUN_S           longest one run may take (default 6 h)
+    LLOCKET_STALL_S             how soon a run whose worker stopped working on it
+                                (died, or its result never reached the engine)
+                                times out and is retried (default 15 min); while
+                                the call runs its timeout is kept this far ahead
     LLOCKET_MAX_WAIT_S          longest a run may wait for a host (default 47 h;
                                 keep it under the engine's retention)
     LLOCKET_NUT_SERVER, LLOCKET_NUT_UPS, LLOCKET_PAUSE_ON_BATTERY
@@ -59,6 +63,7 @@ from hatchet_sdk.types.labels import WorkerLabel
 from pydantic import BaseModel, Field
 
 import engines
+import keepalive
 import llama_server
 import metrics
 import power_guard
@@ -68,6 +73,8 @@ TASK_NAME = "llm-generate"
 WORKER_NAME = os.environ.get("LLOCKET_WORKER_NAME") or socket.gethostname().split(".")[0]
 MAX_RUN_S = float(os.environ.get("LLOCKET_MAX_RUN_S", 6 * 3600))
 MAX_WAIT_S = float(os.environ.get("LLOCKET_MAX_WAIT_S", 47 * 3600))
+STALL_S = float(os.environ.get("LLOCKET_STALL_S", 15 * 60))
+KEEPALIVE_EVERY_S = 60
 IDLE_CHECK_S = 30
 POWER_CHECK_S = 15
 
@@ -148,15 +155,19 @@ def run_model(inp: GenerateInput, should_stop) -> dict:
 @hatchet.task(
     name=TASK_NAME,
     input_validator=GenerateInput,
-    execution_timeout=timedelta(seconds=MAX_RUN_S),
+    # Short, and kept STALL_S ahead while the call runs (keepalive.py): a run this worker
+    # stopped working on times out within STALL_S and is retried, not held for MAX_RUN_S.
+    execution_timeout=timedelta(seconds=keepalive.first_timeout(STALL_S, MAX_RUN_S)),
     schedule_timeout=timedelta(seconds=MAX_WAIT_S),
     retries=1,
 )
 def llm_generate(inp: GenerateInput, ctx: Context) -> dict:
     t0 = time.monotonic()
     job = {"project": inp.project, "model": inp.model, "lane": "hatchet"}
+    alive = keepalive.Keepalive(lambda s: ctx.refresh_timeout(timedelta(seconds=s)), STALL_S, MAX_RUN_S,
+                                every_s=KEEPALIVE_EVERY_S)
     try:
-        with _lock:
+        with alive, _lock:
             result = run_model(inp, should_stop=lambda: ctx.is_cancelled)
     except BaseException:
         metrics.record_outcome(job, "failed", time.monotonic() - t0)

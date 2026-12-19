@@ -34,6 +34,11 @@ lives in git.
   model call at a time for whatever run Hatchet hands it; queueing, order,
   priority, retries and cancelling are Hatchet's. A cancelled run stops
   generating at once (the stream is closed), unlike a running queue job.
+  A run proves it is alive: its timeout is short (`LLOCKET_STALL_S`) and is
+  kept that far ahead only while its call runs (`keepalive.py`), so a run its
+  worker stopped working on (the worker died, or its result never reached
+  the engine) times out within that window and is retried, never holding the
+  host's slot until the longest run's limit.
 
 ## Content
 
